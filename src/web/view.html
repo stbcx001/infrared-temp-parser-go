@@ -1,0 +1,301 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>热成像温度解析</title>
+<style>
+  html,body { margin:0; padding:0; height:100%; background:#1a1a1a; overflow:hidden;
+              font-family: "Microsoft YaHei", sans-serif; }
+  #cv { display:block; cursor: crosshair; }
+  #bar { position: fixed; bottom: 0; left: 0; right: 0; height: 44px;
+         background:#222; display:flex; align-items:center; justify-content:center; gap:12px; }
+  #bar button { padding:6px 16px; font-size:13px; border:0; border-radius:5px; cursor:pointer; color:#fff; }
+  #btnClear { background:#ff6666; } #btnClear:hover { background:#dd2222; }
+  #btnUndo  { background:#ff9933; } #btnUndo:hover  { background:#ee7711; }
+  #btnReset { background:#3388ff; } #btnReset:hover { background:#0066dd; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="bar">
+  <button id="btnClear">清除全部标注</button>
+  <button id="btnUndo">撤销上一组标注</button>
+  <button id="btnReset">重置视图</button>
+</div>
+<script src="thermal_data.js"></script>
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const BTN_H = 44;
+
+// DJI native colormap for the colorbar reference only
+const CMAP = [
+  [0.00, [0x00,0x00,0x20]],
+  [0.20, [0x24,0x00,0x61]],
+  [0.40, [0x6B,0x00,0x82]],
+  [0.55, [0xc0,0x10,0x70]],
+  [0.65, [0xff,0x54,0x00]],
+  [0.80, [0xff,0xD8,0x00]],
+  [1.00, [0xff,0xff,0xC6]],
+];
+function colorAt(x) {
+  x = Math.max(0, Math.min(1, x));
+  for (let i=1; i<CMAP.length; i++) {
+    if (x <= CMAP[i][0]) {
+      const [x0,c0] = CMAP[i-1], [x1,c1] = CMAP[i];
+      const t = (x - x0) / (x1 - x0);
+      return [c0[0]+(c1[0]-c0[0])*t, c0[1]+(c1[1]-c0[1])*t, c0[2]+(c1[2]-c0[2])*t];
+    }
+  }
+  return CMAP[CMAP.length-1][1];
+}
+
+// ---- state ----
+let rows=0, cols=0, data=null, minV=0, medV=0, maxV=0;
+let previewW=0, previewH=0; // DJI native RGB preview size
+let sx=1, sy=1;             // scale from thermal-matrix coords to preview coords
+let previewImg = new Image();
+let imgReady = false;
+let view = { scale:1, offsetX:0, offsetY:0 };
+let baseScale = 1;
+const marks = [];
+let drag = null;
+
+function tempToX(t) {
+  if (maxV === minV) return 0.5;
+  if (t <= medV) {
+    if (medV === minV) return 0.5;
+    return 0.5 * (t - minV) / (medV - minV);
+  } else {
+    if (maxV === medV) return 0.5;
+    return 0.5 + 0.5 * (t - medV) / (maxV - medV);
+  }
+}
+
+function loadData() {
+  const j = window.THERMAL_DATA;
+  if (!j || !j.ok) { alert('解析失败: ' + (j && j.error || '未知错误')); return; }
+  rows = j.rows; cols = j.cols; data = j.data;
+  previewW = j.previewW || cols; previewH = j.previewH || rows;
+  sx = previewW / cols; sy = previewH / rows;
+  minV = j.min; medV = j.median; maxV = j.max;
+  document.title = `最低${minV.toFixed(1)}℃ 最高${maxV.toFixed(1)}℃`;
+
+  previewImg.onload = () => {
+    imgReady = true;
+    resetView();
+    draw();
+  };
+  previewImg.src = 'preview.jpg';
+
+  window.addEventListener('resize', () => { resize(); });
+  resize();
+  bindEvents();
+  draw();
+}
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = innerWidth * dpr;
+  cv.height = (innerHeight - BTN_H) * dpr;
+  cv.style.width = innerWidth + 'px';
+  cv.style.height = (innerHeight - BTN_H) + 'px';
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  draw();
+}
+
+function resetView() {
+  const w = innerWidth, h = innerHeight - BTN_H;
+  const availW = w - 60;
+  baseScale = Math.min(availW / previewW, h / previewH);
+  view.scale = baseScale;
+  view.offsetX = (availW - previewW * baseScale) / 2 + 10;
+  view.offsetY = (h - previewH * baseScale) / 2;
+  draw();
+}
+
+// thermal-matrix coords -> screen coords
+function toScreen(c, r) {
+  // c,r are thermal-matrix pixel coords
+  const px = c * sx, py = r * sy;
+  return [px * view.scale + view.offsetX, py * view.scale + view.offsetY];
+}
+// screen coords -> thermal-matrix coords
+function toData(sxScreen, syScreen) {
+  const px = (sxScreen - view.offsetX) / view.scale;
+  const py = (syScreen - view.offsetY) / view.scale;
+  return [px / sx, py / sy];
+}
+
+function draw() {
+  const w = innerWidth, h = innerHeight - BTN_H;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0,0,w,h);
+
+  // DJI native preview image as base layer
+  if (imgReady) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(previewImg, view.offsetX, view.offsetY,
+                 previewW*view.scale, previewH*view.scale);
+  }
+
+  // border
+  ctx.strokeStyle = '#666';
+  ctx.strokeRect(view.offsetX, view.offsetY, previewW*view.scale, previewH*view.scale);
+
+  // colorbar (reference only)
+  const cbX = w - 36, cbY = 40, cbH = h - 80, cbW = 14;
+  const grad = ctx.createLinearGradient(0, cbY+cbH, 0, cbY);
+  for (let i=0; i<=20; i++) {
+    const [r,g,b] = colorAt(i/20);
+    grad.addColorStop(i/20, `rgb(${r|0},${g|0},${b|0})`);
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(cbX, cbY, cbW, cbH);
+  ctx.fillStyle = '#fff';
+  ctx.font = '11px sans-serif';
+  ctx.fillText(maxV.toFixed(1)+'℃', cbX+cbW+4, cbY+4);
+  ctx.fillText(medV.toFixed(1)+'℃', cbX+cbW+4, cbY+cbH/2+4);
+  ctx.fillText(minV.toFixed(1)+'℃', cbX+cbW+4, cbY+cbH);
+
+  // title
+  ctx.fillStyle = '#fff';
+  ctx.font = '13px sans-serif';
+  ctx.fillText(`最低${minV.toFixed(1)}℃  最高${maxV.toFixed(1)}℃`, 10, 18);
+  ctx.font = '11px sans-serif';
+  ctx.fillStyle = '#bbb';
+  ctx.fillText('滚轮缩放｜中键拖拽平移｜左键单击单点测温｜左键拖动框选最高温｜右键拖动框选最低温', 10, 34);
+
+  // drag rectangle
+  if (drag) {
+    const [sx0,sy0] = toScreen(drag.startC, drag.startR);
+    const [sx1,sy1] = toScreen(drag.curC,  drag.curR);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(Math.min(sx0,sx1), Math.min(sy0,sy1),
+                   Math.abs(sx1-sx0), Math.abs(sy1-sy0));
+  }
+
+  // marks
+  for (const m of marks) {
+    const [px,py] = toScreen(m.col, m.row);
+    if (m.type === 'point') {
+      ctx.fillStyle = '#0ff';
+      ctx.strokeStyle = '#000';
+      ctx.beginPath(); ctx.arc(px,py,3,0,Math.PI*2); ctx.fill(); ctx.stroke();
+      drawLabel(px+8, py, m.temp.toFixed(2)+'℃', '#fff', '#000');
+    } else if (m.type === 'max') {
+      ctx.fillStyle = '#ffff33';
+      ctx.strokeStyle = '#000';
+      ctx.beginPath(); ctx.arc(px,py,4,0,Math.PI*2); ctx.fill(); ctx.stroke();
+      drawLabel(px+8, py, '最高:'+m.temp.toFixed(2)+'℃', '#000', '#ffff33');
+    } else if (m.type === 'min') {
+      ctx.fillStyle = '#9933ff';
+      ctx.strokeStyle = '#fff';
+      ctx.beginPath(); ctx.arc(px,py,4,0,Math.PI*2); ctx.fill(); ctx.stroke();
+      drawLabel(px+8, py, '最低:'+m.temp.toFixed(2)+'℃', '#fff', '#9933ff');
+    }
+  }
+}
+
+function drawLabel(x, y, text, fg, bg) {
+  ctx.font = '11px sans-serif';
+  const tw = ctx.measureText(text).width + 8;
+  ctx.fillStyle = bg;
+  ctx.globalAlpha = 0.75;
+  ctx.fillRect(x-2, y-10, tw, 14);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = fg;
+  ctx.fillText(text, x+2, y);
+}
+
+// ---- events ----
+let panStart = null;
+
+function bindEvents() {
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    const rect = cv.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const [c0,r0] = toData(mx, my);
+    const factor = e.deltaY < 0 ? 1.2 : 1/1.2;
+    const newScale = view.scale * factor;
+    if (newScale < baseScale) return;
+    view.offsetX = mx - c0 * sx * newScale;
+    view.offsetY = my - r0 * sy * newScale;
+    view.scale = newScale;
+    draw();
+  }, { passive:false });
+
+  cv.addEventListener('mousedown', e => {
+    const rect = cv.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const [c,r] = toData(mx,my);
+    if (e.button === 1) {
+      panStart = { sx:mx, sy:my, offX:view.offsetX, offY:view.offsetY };
+      e.preventDefault();
+    } else if (e.button === 0 || e.button === 2) {
+      drag = { startC:c, startR:r, curC:c, curR:r, button:e.button };
+    }
+  });
+
+  cv.addEventListener('mousemove', e => {
+    const rect = cv.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    if (panStart) {
+      view.offsetX = panStart.offX + (mx - panStart.sx);
+      view.offsetY = panStart.offY + (my - panStart.sy);
+      draw();
+      return;
+    }
+    if (drag) {
+      const [c,r] = toData(mx,my);
+      drag.curC = c; drag.curR = r;
+      draw();
+    }
+  });
+
+  window.addEventListener('mouseup', e => {
+    if (e.button === 1) { panStart = null; draw(); return; }
+    if (!drag) return;
+    const d = drag; drag = null;
+    const dx = d.curC - d.startC, dy = d.curR - d.startR;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 2.0) {
+      const c = Math.round(d.startC), r = Math.round(d.startR);
+      if (c>=0 && c<cols && r>=0 && r<rows) {
+        marks.push({ type:'point', col:c, row:r, temp:data[r*cols+c] });
+      }
+    } else {
+      const c0 = Math.max(0, Math.round(Math.min(d.startC,d.curC)));
+      const c1 = Math.min(cols-1, Math.round(Math.max(d.startC,d.curC)));
+      const r0 = Math.max(0, Math.round(Math.min(d.startR,d.curR)));
+      const r1 = Math.min(rows-1, Math.round(Math.max(d.startR,d.curR)));
+      if (c0===c1 || r0===r1) { draw(); return; }
+      let minT=Infinity, maxT=-Infinity, minC=0,minR=0,maxC=0,maxR=0;
+      for (let r=r0;r<=r1;r++) for (let c=c0;c<=c1;c++) {
+        const v = data[r*cols+c];
+        if (v<minT){minT=v;minC=c;minR=r;}
+        if (v>maxT){maxT=v;maxC=c;maxR=r;}
+      }
+      if (d.button === 0) {
+        marks.push({ type:'max', col:maxC, row:maxR, temp:maxT });
+      } else {
+        marks.push({ type:'min', col:minC, row:minR, temp:minT });
+      }
+    }
+    draw();
+  });
+
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+
+  document.getElementById('btnClear').onclick = () => { marks.length = 0; draw(); };
+  document.getElementById('btnUndo').onclick  = () => { marks.pop(); draw(); };
+  document.getElementById('btnReset').onclick = resetView;
+}
+
+loadData();
+</script>
+</body>
+</html>
